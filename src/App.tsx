@@ -12,13 +12,24 @@ import {
 type Profile = { id: string; email: string | null; full_name: string | null; role: string };
 type Category = { id: string; name: string; slug: string; is_active: boolean };
 type Variant = {
-  id: string; sku: string; variant_name: string; size_label: string | null; price: number;
-  stock_quantity: number; low_stock_threshold: number; is_active: boolean; is_default: boolean;
+  id: string; sku: string; variant_name: string | null; size_label: string | null; price: number;
+  compare_at_price: number | null; stock_quantity: number; low_stock_threshold: number;
+  is_active: boolean; is_default: boolean;
 };
-type ProductImage = { image_url: string; alt_text: string | null; is_primary: boolean };
+type ProductImage = {
+  id: string; image_url: string; alt_text: string | null; sort_order: number; is_primary: boolean;
+};
 type Product = {
-  id: string; name: string; slug: string; kind: string; category_id: string | null; is_active: boolean;
-  short_description: string | null; product_variants: Variant[]; product_images: ProductImage[];
+  id: string; name: string; slug: string; category_id: string | null; kind: string;
+  short_description: string | null; description: string | null; benefit_label: string | null;
+  badge_text: string | null; skin_types: string[]; key_benefits: string[]; ingredients: unknown;
+  how_to_use: string | null; is_featured: boolean; is_active: boolean;
+  product_variants: Variant[]; product_images: ProductImage[];
+};
+type VariantDraft = {
+  key: string; id: string | null; sku: string; size_label: string; price: string;
+  compare_at_price: string; stock_quantity: string; low_stock_threshold: string;
+  is_active: boolean; is_default: boolean;
 };
 type Order = {
   id: string; order_number: string; user_id: string; customer_name: string; customer_email: string;
@@ -163,6 +174,41 @@ function getVariant(product: Product) {
   return variants.find((variant) => variant.is_default) || variants[0] || null;
 }
 
+function newVariantDraft(isDefault: boolean): VariantDraft {
+  return {
+    key: crypto.randomUUID(), id: null, sku: "", size_label: "", price: "",
+    compare_at_price: "", stock_quantity: "0", low_stock_threshold: "5",
+    is_active: true, is_default: isDefault,
+  };
+}
+
+function getVariantDrafts(product: Product | null): VariantDraft[] {
+  if (!product?.product_variants.length) return [newVariantDraft(true)];
+
+  const variants = product.product_variants.map((variant) => ({
+    key: variant.id,
+    id: variant.id,
+    sku: variant.sku || "",
+    size_label: variant.size_label || variant.variant_name || "",
+    price: String(variant.price ?? ""),
+    compare_at_price: variant.compare_at_price == null ? "" : String(variant.compare_at_price),
+    stock_quantity: String(variant.stock_quantity ?? 0),
+    low_stock_threshold: String(variant.low_stock_threshold ?? 5),
+    is_active: variant.is_active,
+    is_default: variant.is_default,
+  }));
+  const defaultVariant = variants.find((variant) => variant.is_active && variant.is_default)
+    || variants.find((variant) => variant.is_active);
+  return variants.map((variant) => ({
+    ...variant,
+    is_default: variant.key === defaultVariant?.key,
+  }));
+}
+
+function parseLineList(value: FormDataEntryValue | null): string[] {
+  return String(value || "").split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+}
+
 function getStock(product: Product) {
   return product.product_variants
     .filter((variant) => variant.is_active !== false)
@@ -220,7 +266,7 @@ function App() {
       const [categories, products, orders, items, reviews] = await Promise.all([
         fetchAll<Category>((from, to) => client.from("categories").select("id,name,slug,is_active").order("sort_order").order("name").range(from, to)),
         fetchAll<Product>((from, to) => client.from("products")
-          .select("id,name,slug,kind,category_id,is_active,short_description,product_variants(id,sku,variant_name,size_label,price,stock_quantity,low_stock_threshold,is_active,is_default),product_images(image_url,alt_text,is_primary)")
+          .select("id,name,slug,category_id,kind,short_description,description,benefit_label,badge_text,skin_types,key_benefits,ingredients,how_to_use,is_featured,is_active,product_variants(id,sku,variant_name,size_label,price,compare_at_price,stock_quantity,low_stock_threshold,is_active,is_default),product_images(id,image_url,alt_text,sort_order,is_primary)")
           .order("created_at", { ascending: false }).range(from, to)),
         fetchAll<Order>((from, to) => client.from("orders")
           .select("id,order_number,user_id,customer_name,customer_email,customer_phone,status,payment_status,currency,subtotal,discount_amount,shipping_fee,tax_amount,total_amount,shipping_address_snapshot,billing_address_snapshot,customer_note,placed_at,created_at")
@@ -379,163 +425,225 @@ function App() {
     setProfile(null);
   }
 
-  async function handleProductSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleProductSubmit(
+    event: FormEvent<HTMLFormElement>,
+    variantDrafts: VariantDraft[],
+  ) {
     event.preventDefault();
-    if (!client || !user) { setError("Sign in as an admin before adding products."); return; }
-    if (editingProduct) {
-      await handleProductUpdate(event, editingProduct);
-      return;
-    }
+    if (!client || !user) { setError("Sign in as an admin before managing products."); return; }
+
     const formElement = event.currentTarget;
     const form = new FormData(formElement);
-    const file = form.get("image");
-    if (!(file instanceof File) || file.size === 0) { setError("Choose a product image."); return; }
-    if (file.size > 5 * 1024 * 1024) { setError("The product image must be 5 MB or smaller."); return; }
-    const extension = file.name.split(".").pop()?.toLowerCase();
+    const fileValue = form.get("image");
+    const selectedFile = fileValue instanceof File && fileValue.size > 0 ? fileValue : null;
+    if (!editingProduct && !selectedFile) { setError("Choose a product image."); return; }
+    if (selectedFile && selectedFile.size > 5 * 1024 * 1024) {
+      setError("The product image must be 5 MB or smaller.");
+      return;
+    }
+
     const contentTypes: Record<string, string> = {
       jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp",
     };
-    if (!extension || !contentTypes[extension]) { setError("Choose a JPG, PNG or WebP image."); return; }
-    const name = String(form.get("name") || "").trim();
-    const sku = String(form.get("sku") || "").trim().toUpperCase();
-    const price = Number(form.get("price"));
-    const stock = Number(form.get("stock"));
-    if (!name || !sku || !Number.isFinite(price) || price < 0 || !Number.isInteger(stock) || stock < 0) {
-      setError("Enter a product name, SKU, valid price, and whole-number stock.");
-      return;
-    }
-    const slug = productSlug(name);
-    const path = `${user.id}/${slug}.${extension}`;
-    setLoading(true);
-    setError("");
-    let uploaded = false;
-    let productId: string | null = null;
-    try {
-      const { error: uploadError } = await client.storage.from(STORAGE_BUCKET)
-        .upload(path, file, { contentType: contentTypes[extension], upsert: false });
-      if (uploadError) throw new Error(`Image upload failed: ${uploadError.message}`);
-      uploaded = true;
-      const { data: product, error: productError } = await client.from("products").insert({
-        category_id: String(form.get("category_id") || "") || null,
-        name, slug, kind: String(form.get("kind") || "other"),
-        short_description: String(form.get("description") || "").trim() || null,
-        is_active: true,
-      }).select("id").single();
-      if (productError) throw new Error(`Product save failed: ${productError.message}`);
-      productId = product.id as string;
-      const size = String(form.get("size") || "").trim();
-      const { error: variantError } = await client.from("product_variants").insert({
-        product_id: productId, sku, variant_name: size || "Default", size_label: size || null,
-        price, stock_quantity: stock, is_default: true, is_active: true,
-      });
-      if (variantError) throw new Error(`Variant save failed: ${variantError.message}`);
-      const { data: image } = client.storage.from(STORAGE_BUCKET).getPublicUrl(path);
-      if (!image.publicUrl) throw new Error("Could not create a public image URL. Confirm the storage bucket is public.");
-      const { error: imageError } = await client.from("product_images").insert({
-        product_id: productId, image_url: image.publicUrl, alt_text: name, sort_order: 0, is_primary: true,
-      });
-      if (imageError) throw new Error(`Product saved, but image record failed: ${imageError.message}`);
-      setProductModal(false);
-      formElement.reset();
-      notify(`${name} was added to your catalogue.`);
-      await loadData();
-    } catch (saveError) {
-      const cleanup: string[] = [];
-      if (productId) {
-        const { error: deleteError } = await client.from("products").delete().eq("id", productId);
-        if (deleteError) cleanup.push(`Product cleanup failed: ${deleteError.message}`);
-      }
-      if (uploaded) {
-        const { error: storageError } = await client.storage.from(STORAGE_BUCKET).remove([path]);
-        if (storageError) cleanup.push(`Image cleanup failed: ${storageError.message}`);
-      }
-      setError(`${errorText(saveError)}${cleanup.length ? ` ${cleanup.join(" ")}` : ""}`);
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleProductUpdate(event: FormEvent<HTMLFormElement>, product: Product) {
-    if (!client || !user) { setError("Sign in as an admin before editing products."); return; }
-    const formElement = event.currentTarget;
-    const form = new FormData(formElement);
-    const file = form.get("image");
-    const selectedFile = file instanceof File && file.size > 0 ? file : null;
-    if (selectedFile && selectedFile.size > 5 * 1024 * 1024) { setError("The product image must be 5 MB or smaller."); return; }
-
-    const name = String(form.get("name") || "").trim();
-    const sku = String(form.get("sku") || "").trim().toUpperCase();
-    const price = Number(form.get("price"));
-    const stock = Number(form.get("stock"));
-    if (!name || !sku || !Number.isFinite(price) || price < 0 || !Number.isInteger(stock) || stock < 0) {
-      setError("Enter a product name, SKU, valid price, and whole-number stock.");
+    const extension = selectedFile?.name.split(".").pop()?.toLowerCase();
+    if (selectedFile && (!extension || !contentTypes[extension])) {
+      setError("Choose a JPG, PNG or WebP image.");
       return;
     }
 
-    let imagePath: string | null = null;
+    const name = String(form.get("name") || "").trim();
+    const enteredSlug = String(form.get("slug") || "").trim();
+    const slug = enteredSlug || editingProduct?.slug || (name ? productSlug(name) : "");
+    const kind = String(form.get("kind") || "").trim();
+    if (!name || !slug || !kind) {
+      setError("Enter a product name, slug, and product type.");
+      return;
+    }
+
+    if (!variantDrafts.length) {
+      setError("Add at least one product variant.");
+      return;
+    }
+    const activeDrafts = variantDrafts.filter((variant) => variant.is_active);
+    if (!activeDrafts.length) {
+      setError("At least one product variant must remain active.");
+      return;
+    }
+    const chosenDefault = activeDrafts.find((variant) => variant.is_default) || activeDrafts[0];
+    const seenSkus = new Set<string>();
+    const validatedVariants: Array<{
+      key: string; id: string | null; sku: string; variant_name: string; size_label: string;
+      price: number; compare_at_price: number | null; stock_quantity: number;
+      low_stock_threshold: number; is_active: boolean; is_default: boolean;
+    }> = [];
+    for (const variant of variantDrafts) {
+      const sku = variant.sku.trim().toUpperCase();
+      const size = variant.size_label.trim();
+      const price = Number(variant.price);
+      const compareAtPrice = variant.compare_at_price.trim() === "" ? null : Number(variant.compare_at_price);
+      const stock = Number(variant.stock_quantity);
+      const lowStockThreshold = Number(variant.low_stock_threshold);
+      if (!sku || !size || sku.length > 80 || size.length > 60) {
+        setError("Every variant needs a SKU (up to 80 characters) and size (up to 60 characters).");
+        return;
+      }
+      if (seenSkus.has(sku.toLowerCase())) {
+        setError(`The SKU ${sku} is used more than once in this product.`);
+        return;
+      }
+      seenSkus.add(sku.toLowerCase());
+      if (variant.price.trim() === "" || !Number.isFinite(price) || price < 0) {
+        setError(`Enter a nonnegative selling price for ${sku}.`);
+        return;
+      }
+      if (compareAtPrice !== null &&
+        (!Number.isFinite(compareAtPrice) || compareAtPrice < price)) {
+        setError(`Compare-at price for ${sku} must be blank or at least its selling price.`);
+        return;
+      }
+      if (variant.stock_quantity.trim() === "" || !Number.isInteger(stock) || stock < 0) {
+        setError(`Stock for ${sku} must be a nonnegative whole number.`);
+        return;
+      }
+      if (variant.low_stock_threshold.trim() === "" ||
+        !Number.isInteger(lowStockThreshold) || lowStockThreshold < 0) {
+        setError(`Low-stock threshold for ${sku} must be a nonnegative whole number.`);
+        return;
+      }
+      validatedVariants.push({
+        key: variant.key, id: variant.id, sku, variant_name: size, size_label: size,
+        price, compare_at_price: compareAtPrice, stock_quantity: stock,
+        low_stock_threshold: lowStockThreshold, is_active: variant.is_active,
+        is_default: variant.is_active && variant.key === chosenDefault.key,
+      });
+    }
+
+    const currentProductVariantIds = new Set(editingProduct?.product_variants.map((variant) => variant.id) || []);
+    const existingSkuOwners = new Map<string, string>();
+    for (const product of data.products) {
+      for (const variant of product.product_variants) {
+        if (!currentProductVariantIds.has(variant.id)) {
+          existingSkuOwners.set(variant.sku.trim().toUpperCase(), variant.id);
+        }
+      }
+    }
+    const duplicateSku = validatedVariants.find((variant) => existingSkuOwners.has(variant.sku));
+    if (duplicateSku) {
+      setError(`SKU ${duplicateSku.sku} is already assigned to another variant.`);
+      return;
+    }
+
+    const productValues = {
+      category_id: String(form.get("category_id") || "") || null,
+      name,
+      slug,
+      kind,
+      short_description: String(form.get("short_description") || "").trim() || null,
+      description: String(form.get("description") || "").trim() || null,
+      benefit_label: String(form.get("benefit_label") || "").trim() || null,
+      badge_text: String(form.get("badge_text") || "").trim() || null,
+      skin_types: parseLineList(form.get("skin_types")),
+      key_benefits: parseLineList(form.get("key_benefits")),
+      how_to_use: String(form.get("how_to_use") || "").trim() || null,
+      is_featured: form.has("is_featured"),
+      is_active: form.has("is_active"),
+    };
+
     setLoading(true);
     setError("");
+    let productSaved = false;
+    let savedProductId = editingProduct?.id || "";
+    let uploadedPath = "";
     try {
-      let imageUrl: string | null = null;
-      if (selectedFile) {
-        const extension = selectedFile.name.split(".").pop()?.toLowerCase();
-        const contentTypes: Record<string, string> = {
-          jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp",
-        };
-        if (!extension || !contentTypes[extension]) throw new Error("Choose a JPG, PNG or WebP image.");
+      if (editingProduct) {
+        const { error: productError } = await client.from("products")
+          .update(productValues).eq("id", editingProduct.id).select("id").single();
+        if (productError) throw new Error(`Product details could not be updated: ${productError.message}`);
+      } else {
+        const { data: savedProduct, error: productError } = await client.from("products")
+          .insert(productValues).select("id").single();
+        if (productError) throw new Error(`Product save failed: ${productError.message}`);
+        savedProductId = savedProduct.id as string;
+      }
+      productSaved = true;
+
+      const variantValues = validatedVariants.map((variant) => ({
+        sku: variant.sku,
+        variant_name: variant.variant_name,
+        size_label: variant.size_label,
+        price: variant.price,
+        compare_at_price: variant.compare_at_price,
+        stock_quantity: variant.stock_quantity,
+        low_stock_threshold: variant.low_stock_threshold,
+        is_active: variant.is_active,
+        is_default: variant.is_default,
+      }));
+      for (let index = 0; index < validatedVariants.length; index += 1) {
+        const variant = validatedVariants[index];
+        if (!variant.id) continue;
+        const { error: variantError } = await client.from("product_variants")
+          .update(variantValues[index]).eq("id", variant.id).select("id").single();
+        if (variantError) throw new Error(`Variant ${variant.sku} could not be updated: ${variantError.message}`);
+      }
+      const newVariants = validatedVariants.flatMap((variant, index) =>
+        variant.id ? [] : [{ product_id: savedProductId, ...variantValues[index] }],
+      );
+      if (newVariants.length) {
+        const { error: variantError } = await client.from("product_variants").insert(newVariants);
+        if (variantError) throw new Error(`New product variants could not be saved: ${variantError.message}`);
+      }
+
+      if (selectedFile && extension) {
         const path = `${user.id}/${crypto.randomUUID()}.${extension}`;
         const { error: uploadError } = await client.storage.from(STORAGE_BUCKET)
           .upload(path, selectedFile, { contentType: contentTypes[extension], upsert: false });
         if (uploadError) throw new Error(`Image upload failed: ${uploadError.message}`);
-        imagePath = path;
+        uploadedPath = path;
         const { data: image } = client.storage.from(STORAGE_BUCKET).getPublicUrl(path);
-        if (!image.publicUrl) throw new Error("Could not create a public image URL. Confirm the storage bucket is public.");
-        imageUrl = image.publicUrl;
-      }
+        if (!image.publicUrl) {
+          throw new Error("Could not create a public image URL. Confirm the storage bucket is public.");
+        }
 
-      const { error: productError } = await client.from("products").update({
-        category_id: String(form.get("category_id") || "") || null,
-        name, kind: String(form.get("kind") || "other"),
-        short_description: String(form.get("description") || "").trim() || null,
-      }).eq("id", product.id).select("id").single();
-      if (productError) throw new Error(`Product details could not be updated: ${productError.message}`);
-
-      const variant = getVariant(product);
-      const size = String(form.get("size") || "").trim();
-      const variantValues = {
-        sku, variant_name: size || "Default", size_label: size || null, price, stock_quantity: stock,
-      };
-      const { error: variantError } = variant
-        ? await client.from("product_variants").update(variantValues).eq("id", variant.id).select("id").single()
-        : await client.from("product_variants").insert({
-          product_id: product.id, ...variantValues, is_default: true, is_active: true,
-        }).select("id").single();
-      if (variantError) throw new Error(`Product details were updated, but its SKU, size, price or stock could not be saved: ${variantError.message}`);
-
-      if (imageUrl) {
-        const { data: existingImages, error: existingImageError } = await client.from("product_images")
-          .select("id").eq("product_id", product.id).order("is_primary", { ascending: false }).limit(1);
-        if (existingImageError) throw new Error(`Product details were updated, but its image could not be loaded: ${existingImageError.message}`);
-        const existingImageId = existingImages?.[0]?.id;
-        const imageResult = existingImageId
-          ? await client.from("product_images").update({ image_url: imageUrl, alt_text: name, is_primary: true }).eq("id", existingImageId)
-          : await client.from("product_images").insert({
-            product_id: product.id, image_url: imageUrl, alt_text: name, sort_order: 0, is_primary: true,
+        const existingImage = editingProduct?.product_images
+          .slice()
+          .sort((a, b) => Number(b.is_primary) - Number(a.is_primary) || a.sort_order - b.sort_order)[0];
+        if (existingImage) {
+          const { error: imageError } = await client.from("product_images").update({
+            image_url: image.publicUrl, alt_text: name, is_primary: true,
+          }).eq("id", existingImage.id);
+          if (imageError) throw new Error(`Product image could not be saved: ${imageError.message}`);
+          const { error: primaryError } = await client.from("product_images")
+            .update({ is_primary: false }).eq("product_id", savedProductId)
+            .neq("id", existingImage.id).eq("is_primary", true);
+          if (primaryError) throw new Error(`Other primary image flags could not be cleared: ${primaryError.message}`);
+        } else {
+          const { error: imageError } = await client.from("product_images").insert({
+            product_id: savedProductId, image_url: image.publicUrl, alt_text: name,
+            sort_order: 0, is_primary: true,
           });
-        if (imageResult.error) throw new Error(`Product details were updated, but its image could not be saved: ${imageResult.error.message}`);
+          if (imageError) throw new Error(`Product image could not be saved: ${imageError.message}`);
+        }
       }
 
       setProductModal(false);
       setEditingProduct(null);
-      notify(`${name} was updated.`);
+      formElement.reset();
+      notify(editingProduct ? `${name} was updated.` : `${name} was added to your catalogue.`);
       await loadData();
     } catch (saveError) {
-      const cleanup: string[] = [];
-      if (imagePath) {
-        const { error: storageError } = await client.storage.from(STORAGE_BUCKET).remove([imagePath]);
-        if (storageError) cleanup.push(`Uploaded image cleanup failed: ${storageError.message}`);
+      const message = errorText(saveError);
+      if (productSaved) {
+        setProductModal(false);
+        setEditingProduct(null);
+        await loadData();
       }
-      setError(`${errorText(saveError)}${cleanup.length ? ` ${cleanup.join(" ")}` : ""}`);
+      const partialSaveMessage = productSaved
+        ? " Some product or variant changes may already be saved; no product, image, or variant records were deleted. Refresh the catalogue and review the product before retrying."
+        : "";
+      const uploadMessage = uploadedPath
+        ? ` The new Storage object was retained at ${uploadedPath}; it was not removed.`
+        : "";
+      setError(`${message}${partialSaveMessage}${uploadMessage}`);
     } finally {
       setLoading(false);
     }
@@ -654,7 +762,7 @@ function App() {
         ))}
       </nav>
 
-      {productModal && <ProductModal categories={data.categories} loading={loading} product={editingProduct}
+      {productModal && <ProductModal key={editingProduct?.id || "new-product"} categories={data.categories} loading={loading} product={editingProduct}
         onClose={() => { setProductModal(false); setEditingProduct(null); }} onSubmit={handleProductSubmit} />}
       {settingsModal && <SettingsModal onClose={() => setSettingsModal(false)} />}
       {toast && <div className="toast" role="status">{toast}</div>}
@@ -872,31 +980,96 @@ function Reviews({ products, reviews }: { products: Product[]; reviews: Review[]
 
 function ProductModal({ categories, loading, product, onClose, onSubmit }: {
   categories: Category[]; loading: boolean; product: Product | null; onClose: () => void;
-  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  onSubmit: (event: FormEvent<HTMLFormElement>, variants: VariantDraft[]) => void;
 }) {
-  const variant = product ? getVariant(product) : null;
   const [preview, setPreview] = useState(product ? getImage(product) : "");
+  const [variants, setVariants] = useState(() => getVariantDrafts(product));
   useEffect(() => () => { if (preview.startsWith("blob:")) URL.revokeObjectURL(preview); }, [preview]);
+  function updateVariant(key: string, changes: Partial<VariantDraft>) {
+    setVariants((current) => {
+      let updated = current.map((variant) => variant.key === key ? { ...variant, ...changes } : variant);
+      if (changes.is_active === false && current.find((variant) => variant.key === key)?.is_default) {
+        const replacement = updated.find((variant) => variant.is_active && variant.key !== key);
+        updated = updated.map((variant) => ({
+          ...variant,
+          is_default: variant.key === replacement?.key,
+        }));
+      } else if (changes.is_active === true &&
+        !current.some((variant) => variant.is_active && variant.is_default)) {
+        updated = updated.map((variant) => ({
+          ...variant,
+          is_default: variant.key === key,
+        }));
+      }
+      return updated;
+    });
+  }
+
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-    <form className="modal" onSubmit={onSubmit}>
-      <div className="modal-head"><div><h2>{product ? "Edit product" : "Add a product"}</h2><p>Uses your existing products, variants and product_images tables.</p></div><button className="icon-button" type="button" aria-label="Close" onClick={onClose}><X size={17} /></button></div>
+    <form className="modal product-modal" onSubmit={(event) => onSubmit(event, variants)}>
+      <div className="modal-head"><div><h2>{product ? "Edit product" : "Add a product"}</h2><p>Uses existing product, variant, image, and Storage records.</p></div><button className="icon-button" type="button" aria-label="Close" onClick={onClose} disabled={loading}><X size={17} /></button></div>
       <div className="form-grid">
         <div className="field full"><span>Product image {product ? "(optional)" : "*"}</span><label className="upload-box" htmlFor="productImage">
           <input id="productImage" name="image" type="file" accept="image/png,image/jpeg,image/webp" required={!product}
             onChange={(event) => { const file = event.target.files?.[0]; if (file) setPreview(URL.createObjectURL(file)); }} />
           {preview ? <img src={preview} alt="Product image preview" /> : <span className="upload-hint"><Upload size={20} /><strong>Choose an image to upload</strong><small>JPG, PNG or WebP · up to 5 MB</small></span>}
         </label></div>
-        <label className="field full"><span>Product name *</span><input name="name" defaultValue={product?.name || ""} required maxLength={120} placeholder="e.g. Daily Barrier Moisturiser" /></label>
-        <label className="field"><span>Category</span><select name="category_id" defaultValue={product?.category_id || ""}><option value="">Uncategorised</option>{categories.filter((category) => category.is_active).map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select></label>
-        <label className="field"><span>Product type</span><select name="kind" defaultValue={product?.kind || "serum"}><option value="serum">Serum</option><option value="cleanser">Cleanser</option><option value="moisturiser">Moisturiser</option><option value="sunscreen">Sunscreen</option><option value="toner">Toner</option><option value="other">Other</option></select></label>
-        <label className="field"><span>SKU *</span><input name="sku" defaultValue={variant?.sku || ""} required maxLength={80} placeholder="AURA-SER-001" /></label>
-        <label className="field"><span>Size / variant</span><input name="size" defaultValue={variant?.size_label || variant?.variant_name || ""} maxLength={60} placeholder="30 ml" /></label>
-        <label className="field"><span>Selling price (₹) *</span><input name="price" type="number" defaultValue={variant?.price ?? ""} min="0" step="0.01" required placeholder="649" /></label>
-        <label className="field"><span>Opening stock *</span><input name="stock" type="number" defaultValue={variant?.stock_quantity ?? ""} min="0" step="1" required placeholder="25" /></label>
-        <label className="field full"><span>Short description</span><textarea name="description" defaultValue={product?.short_description || ""} maxLength={300} placeholder="A few words about what makes this product special." /></label>
-        <p className="form-help full">{product ? "Leave the image unchanged, or choose a replacement. Changes are saved to the existing Supabase rows." : "The image uploads to the Supabase Storage bucket configured in your env file. No database tables or columns are changed."}</p>
+        <label className="field"><span>Product name *</span><input name="name" defaultValue={product?.name || ""} required maxLength={120} placeholder="e.g. Daily Barrier Moisturiser" /></label>
+        <label className="field"><span>Slug</span><input name="slug" defaultValue={product?.slug || ""} placeholder="Leave blank to generate on creation" /></label>
+        <label className="field"><span>Category</span><select name="category_id" defaultValue={product?.category_id || ""}><option value="">Uncategorised</option>{categories.filter((category) => category.is_active || category.id === product?.category_id).map((category) => <option key={category.id} value={category.id}>{category.name}{category.is_active ? "" : " (inactive)"}</option>)}</select></label>
+        <label className="field"><span>Product type *</span><input name="kind" defaultValue={product?.kind || "serum"} required maxLength={80} placeholder="e.g. serum, cream, cleanser" /></label>
+        <label className="field"><span>Benefit label</span><input name="benefit_label" defaultValue={product?.benefit_label || ""} placeholder="e.g. PLUMP + HYDRATE" /></label>
+        <label className="field"><span>Badge text</span><input name="badge_text" defaultValue={product?.badge_text || ""} placeholder="Optional product badge" /></label>
+        <label className="field full"><span>Short description</span><textarea name="short_description" defaultValue={product?.short_description || ""} maxLength={300} placeholder="A concise product introduction." /></label>
+        <label className="field full"><span>Full description</span><textarea name="description" defaultValue={product?.description || ""} placeholder="Product details and what makes it special." /></label>
+        <label className="field"><span>Skin types (one per line)</span><textarea name="skin_types" defaultValue={product?.skin_types?.join("\n") || ""} placeholder={"dry\nnormal\ncombination"} /></label>
+        <label className="field"><span>Key benefits (one per line)</span><textarea name="key_benefits" defaultValue={product?.key_benefits?.join("\n") || ""} placeholder={"Supports the skin barrier\nHydrates"} /></label>
+        <label className="field full"><span>How to use</span><textarea name="how_to_use" defaultValue={product?.how_to_use || ""} placeholder="Directions for use." /></label>
+        <div className="check-fields full">
+          <label className="checkbox-field"><input name="is_featured" type="checkbox" defaultChecked={product?.is_featured ?? false} /><span>Featured product</span></label>
+          <label className="checkbox-field"><input name="is_active" type="checkbox" defaultChecked={product?.is_active ?? true} /><span>Active in storefront</span></label>
+        </div>
+        <section className="variant-section full" aria-labelledby="variant-heading">
+          <div className="variant-section-head">
+            <div><h3 id="variant-heading">Variants</h3><p>Keep existing variants, or deactivate those no longer sold. Variants are never deleted here.</p></div>
+            <button className="button secondary" type="button" disabled={loading}
+              onClick={() => setVariants((current) => [...current, newVariantDraft(!current.some((variant) => variant.is_active && variant.is_default))])}>
+              <Plus size={14} /> Add variant
+            </button>
+          </div>
+          <div className="variant-list">
+            {variants.map((variant, index) => (
+              <article className={`variant-card ${variant.is_active ? "" : "inactive"}`} key={variant.key}>
+                <div className="variant-card-head"><strong>Variant {index + 1}{variant.id ? " · saved" : " · new"}</strong>
+                  <label className="checkbox-field"><input type="checkbox" checked={variant.is_active}
+                    onChange={(event) => updateVariant(variant.key, { is_active: event.target.checked })} /><span>Active</span></label>
+                </div>
+                <div className="variant-fields">
+                  <label className="field"><span>SKU *</span><input value={variant.sku} required maxLength={80}
+                    onChange={(event) => updateVariant(variant.key, { sku: event.target.value.toUpperCase() })} placeholder="AURA-SER-001" /></label>
+                  <label className="field"><span>Size / variant *</span><input value={variant.size_label} required maxLength={60}
+                    onChange={(event) => updateVariant(variant.key, { size_label: event.target.value })} placeholder="30 ml" /></label>
+                  <label className="field"><span>Selling price (₹) *</span><input type="number" value={variant.price} required min="0" step="0.01"
+                    onChange={(event) => updateVariant(variant.key, { price: event.target.value })} placeholder="649" /></label>
+                  <label className="field"><span>Compare-at price (₹)</span><input type="number" value={variant.compare_at_price} min="0" step="0.01"
+                    onChange={(event) => updateVariant(variant.key, { compare_at_price: event.target.value })} placeholder="Optional" /></label>
+                  <label className="field"><span>Stock *</span><input type="number" value={variant.stock_quantity} required min="0" step="1"
+                    onChange={(event) => updateVariant(variant.key, { stock_quantity: event.target.value })} /></label>
+                  <label className="field"><span>Low-stock threshold *</span><input type="number" value={variant.low_stock_threshold} required min="0" step="1"
+                    onChange={(event) => updateVariant(variant.key, { low_stock_threshold: event.target.value })} /></label>
+                </div>
+                <label className="checkbox-field default-variant"><input type="radio" name="default_variant" checked={variant.is_active && variant.is_default}
+                  disabled={!variant.is_active} onChange={() => setVariants((current) => current.map((item) => ({
+                    ...item, is_default: item.key === variant.key,
+                  })))} /><span>Default variant</span></label>
+              </article>
+            ))}
+          </div>
+        </section>
+        <div className="notice full"><strong>Ingredients editing is deferred.</strong> The existing JSONB format could not be verified from the checked-in setup or available examples. Existing ingredient values are left unchanged; new products use the database default.</div>
+        <p className="form-help full">{product ? "Leave the image unchanged to preserve it. Replacing it updates the existing primary image row when available." : "The image uploads to your configured Supabase Storage bucket. No database schema changes are made."}</p>
       </div>
-      <div className="modal-actions"><button className="button secondary" type="button" onClick={onClose}>Cancel</button><button className="button" type="submit" disabled={loading}>{loading ? "Saving…" : product ? "Save changes" : "Save product"}</button></div>
+      <div className="modal-actions"><button className="button secondary" type="button" onClick={onClose} disabled={loading}>Cancel</button><button className="button" type="submit" disabled={loading}>{loading ? "Saving…" : product ? "Save changes" : "Save product"}</button></div>
     </form>
   </div>;
 }

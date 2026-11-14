@@ -15,9 +15,18 @@ environment values.
 
 Set `VITE_SUPABASE_STORAGE_BUCKET` to an existing public Supabase Storage bucket
 (default: `product-images`). Configure Storage policies to allow authenticated
-admins to upload and remove their own product images. The dashboard adds rows to
-the existing `products`, `product_variants`, and `product_images` tables; it
-does not modify the database schema.
+admins to upload product images. The dashboard saves the public URL in the
+existing `product_images` table. Replacing an image does not remove its prior
+Storage object.
+
+The product form edits the existing product fields and supports multiple
+variants. Variant SKUs must be unique, and variants that are no longer sold
+should be deactivated rather than deleted so existing references are preserved.
+The form does not edit `ingredients`: its JSONB format must be verified against
+the live catalogue before an editor can safely be added. Existing ingredient
+values are left unchanged, and new products use the database default. The
+dashboard uses the existing `products`, `product_variants`, and `product_images`
+tables; it does not modify the database schema.
 
 ## Order CSV export
 
